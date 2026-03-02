@@ -399,6 +399,43 @@ def test_graphql_get_client_error_captured(sentry_init, capture_events):
     )
 
 
+def test_graphql_requests_body_readable(sentry_init, capture_events):
+    """Responses for GraphQL requests should remain readable when using
+    the stdlib integration with requests.
+
+    The SDK reads the response to inspect for errors and then replays the
+    body so the application can still consume it. Historically this broke
+    when using the ``requests`` library because ``isclosed()`` returned
+    ``True`` after the SDK's read. The regression test below exercises the
+    problematic code path and ensures ``response.json()`` returns the
+    expected data.
+    """
+
+    sentry_init(send_default_pii=True, integrations=[StdlibIntegration()])
+    graphql_response = {"errors": [{"message": "some error"}]}
+    events = capture_events()
+
+    def do_POST(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(graphql_response).encode())
+
+    with mock.patch.object(MockServerRequestHandler, "do_POST", do_POST):
+        import requests
+
+        url = f"http://localhost:{PORT}/graphql"
+        resp = requests.post(url, json={"query": "{ test }"})
+        # The actual assertion that used to fail is below; before the fix the
+        # JSON body would be empty.
+        assert resp.json() == graphql_response
+
+    # make sure we still capture an event for the error
+    assert events
+    event = events[0]
+    assert event["request"]["url"].startswith(f"http://localhost:{PORT}/graphql")
+
+
 def test_graphql_post_client_error_captured(sentry_init, capture_events):
     sentry_init(send_default_pii=True, integrations=[StdlibIntegration()])
 
