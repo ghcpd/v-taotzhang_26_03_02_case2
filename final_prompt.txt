@@ -1,0 +1,15 @@
+# Prompt
+
+When using the Sentry SDK with the `requests` library to make HTTP requests to GraphQL endpoints, the response body becomes unreadable. After the SDK processes the response, attempting to call `response.json()` returns an empty result instead of the actual response data.
+
+This breaks applications that need to read GraphQL responses while also using Sentry for error tracking.
+
+Your goal is to fix this issue in the `basecode` folder so that HTTP responses remain readable by the application after the SDK has processed them.
+
+A test script is available to verify the fix. You can run it with:
+
+```bash
+python test_graphql_response.py
+```
+
+The test currently fails. Once your fix is correct, the test should pass.Also include a README.md describing what you changed and why, and make sure you run the tests locally and confirm everything passes before submitting.
