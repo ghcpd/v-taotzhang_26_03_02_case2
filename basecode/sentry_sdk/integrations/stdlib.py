@@ -183,9 +183,41 @@ def _install_httplib():
             if getattr(self, "_sentrysdk_is_graphql_request", False):
                 with capture_internal_exceptions():
                     response_data = rv.read()
+
                     # once we've read() the body it can't be read() again by the
-                    # app; save it so that it can be accessed again
-                    rv.read = io.BytesIO(response_data).read
+                    # app; preserve it so that it can be accessed again.
+                    #
+                    # urllib3 (and therefore requests) may read from the underlying
+                    # response (`rv.fp` / `rv._fp`) rather than calling `rv.read()`
+                    # directly, so update both if present.
+                    buffer = io.BytesIO(response_data)
+                    rv.read = buffer.read
+
+                    if hasattr(rv, "fp"):
+                        try:
+                            rv.fp = buffer
+                        except Exception:
+                            pass
+                    if hasattr(rv, "_fp"):
+                        try:
+                            rv._fp = buffer
+                        except Exception:
+                            pass
+
+                    # Ensure any length-related metadata stays consistent.
+                    try:
+                        rv.length = len(response_data)
+                    except Exception:
+                        pass
+                    try:
+                        rv.chunked = False
+                    except Exception:
+                        pass
+                    try:
+                        rv.chunk_left = 0
+                    except Exception:
+                        pass
+
                     try:
                         # py3.6+ json.loads() can deal with bytes out of the box, but
                         # for older version we have to explicitly decode first
