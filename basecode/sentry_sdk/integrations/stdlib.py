@@ -178,14 +178,37 @@ def _install_httplib():
         if url is None:
             return rv
 
+        # Check if this request is being handled by urllib3
+        # If so, skip GraphQL processing here as it will be handled by urllib3 patches
+        is_urllib3_request = False
+        try:
+            import inspect
+            frame = inspect.currentframe()
+            if frame and frame.f_back:
+                module = inspect.getmodule(frame.f_back)
+                if module and 'urllib3' in module.__name__:
+                    is_urllib3_request = True
+        except Exception:
+            pass
+        
+        if is_urllib3_request:
+            # urllib3 will handle this request, skip GraphQL processing here
+            return rv
+
         if integration.capture_graphql_errors:
             response_body = None
             if getattr(self, "_sentrysdk_is_graphql_request", False):
                 with capture_internal_exceptions():
                     response_data = rv.read()
                     # once we've read() the body it can't be read() again by the
-                    # app; save it so that it can be accessed again
-                    rv.read = io.BytesIO(response_data).read
+                    # app; save it so that it can be accessed again by wrapping
+                    # it in a BytesIO object and replacing the read method
+                    _response_buffer = io.BytesIO(response_data)
+                    
+                    def buffered_read(amt=None):
+                        return _response_buffer.read(amt)
+                    
+                    rv.read = buffered_read
                     try:
                         # py3.6+ json.loads() can deal with bytes out of the box, but
                         # for older version we have to explicitly decode first
@@ -224,6 +247,141 @@ def _install_httplib():
     HTTPConnection.putrequest = putrequest
     HTTPConnection.endheaders = endheaders
     HTTPConnection.getresponse = getresponse
+    
+    # Also patch urllib3's HTTPConnection if available
+    try:
+        import urllib3.connection
+        import urllib3.response
+        
+        urllib3_conn_putrequest = urllib3.connection.HTTPConnection.putrequest
+        urllib3_conn_endheaders = urllib3.connection.HTTPConnection.endheaders
+        
+        # Patch putrequest to set up tracking
+        def urllib3_putrequest(self, method, url, *args, **kwargs):
+            # type: (urllib3.connection.HTTPConnection, str, str, *Any, **Any) -> Any
+            hub = Hub.current
+            if hub.get_integration(StdlibIntegration) is None:
+                return urllib3_conn_putrequest(self, method, url, *args, **kwargs)
+
+            host = self.host
+            port = self.port
+            default_port = self.default_port
+
+            real_url = url
+            if real_url is None or not real_url.startswith(("http://", "https://")):
+                real_url = "%s://%s%s%s" % (
+                    default_port == 443 and "https" or "http",
+                    host,
+                    port != default_port and ":%s" % port or "",
+                    url,
+                )
+            self._sentrysdk_url = real_url
+
+            parsed_url = None
+            with capture_internal_exceptions():
+                parsed_url = parse_url(real_url, sanitize=False)
+                self._sentrysdk_is_graphql_request = parsed_url.url.endswith("/graphql")
+
+            self._sentrysdk_method = method
+
+            return urllib3_conn_putrequest(self, method, url, *args, **kwargs)
+
+        # Patch endheaders to capture request body
+        def urllib3_endheaders(self, message_body=None, **kwargs):
+            # type: (urllib3.connection.HTTPConnection, Any, **Any) -> Any
+            rv = urllib3_conn_endheaders(self, message_body, **kwargs)
+
+            integration = Hub.current.get_integration(StdlibIntegration)
+            if integration is None:
+                return rv
+
+            if integration.capture_graphql_errors and getattr(
+                self, "_sentrysdk_is_graphql_request", False
+            ):
+                self._sentry_request_body = message_body
+
+            return rv
+        
+        urllib3.connection.HTTPConnection.putrequest = urllib3_putrequest
+        urllib3.connection.HTTPConnection.endheaders = urllib3_endheaders
+        
+        # Patch getresponse to store GraphQL info on the response
+        urllib3_conn_getresponse = urllib3.connection.HTTPConnection.getresponse
+        
+        def urllib3_getresponse(self, *args, **kwargs):
+            # type: (urllib3.connection.HTTPConnection, *Any, **Any) -> Any
+            rv = urllib3_conn_getresponse(self, *args, **kwargs)
+            
+            # Store the GraphQL flag and other info on the response for later access
+            if getattr(self, "_sentrysdk_is_graphql_request", False):
+                rv._sentrysdk_is_graphql_request = True
+                rv._sentrysdk_url = getattr(self, "_sentrysdk_url", None)
+                rv._sentrysdk_method = getattr(self, "_sentrysdk_method", None)
+                rv._sentry_request_body = getattr(self, "_sentry_request_body", None)
+            
+            return rv
+        
+        urllib3.connection.HTTPConnection.getresponse = urllib3_getresponse
+        
+        # Patch urllib3.response.HTTPResponse.read() to capture the response body
+        # without preventing it from being returned to the caller
+        original_urllib3_response_read = urllib3.response.HTTPResponse.read
+        
+        def urllib3_response_read(self, *args, **kwargs):
+            # type: (urllib3.response.HTTPResponse, *Any, **Any) -> bytes
+            # Call the original read method
+            response_data = original_urllib3_response_read(self, *args, **kwargs)
+            
+            # Check if this is a GraphQL request
+            if not getattr(self, "_sentrysdk_is_graphql_request", False):
+                return response_data
+            
+            # Get the hub and integration
+            hub = Hub.current
+            integration = hub.get_integration(StdlibIntegration)
+            if integration is None or not integration.capture_graphql_errors:
+                return response_data
+            
+            # This is a GraphQL request, check for errors in the response
+            with capture_internal_exceptions():
+                try:
+                    response_body = json.loads(response_data.decode())
+                    
+                    is_graphql_response_with_errors = isinstance(
+                        response_body, dict
+                    ) and response_body.get("errors")
+                    if is_graphql_response_with_errors:
+                        url = getattr(self, "_sentrysdk_url", None)
+                        method = getattr(self, "_sentrysdk_method", None)
+                        request_body = getattr(self, "_sentry_request_body", None)
+                        with hub.configure_scope() as scope:
+                            scope.add_event_processor(
+                                _make_request_processor(
+                                    url, method, self.status, request_body, response_body
+                                )
+                            )
+                            try:
+                                raise SentryGraphQLClientError
+                            except SentryGraphQLClientError as ex:
+                                event, hint = event_from_exception(
+                                    ex,
+                                    client_options=hub.client.options if hub.client else None,
+                                    mechanism={
+                                        "type": StdlibIntegration.identifier,
+                                        "handled": False,
+                                    },
+                                )
+
+                        hub.capture_event(event, hint=hint)
+                except Exception:
+                    pass
+            
+            return response_data
+        
+        urllib3.response.HTTPResponse.read = urllib3_response_read
+        
+    except ImportError:
+        pass
 
 
 def _make_request_processor(url, method, status, request_body, response_body):
