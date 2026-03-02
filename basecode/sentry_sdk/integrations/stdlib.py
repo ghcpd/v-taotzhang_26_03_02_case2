@@ -184,8 +184,18 @@ def _install_httplib():
                 with capture_internal_exceptions():
                     response_data = rv.read()
                     # once we've read() the body it can't be read() again by the
-                    # app; save it so that it can be accessed again
-                    rv.read = io.BytesIO(response_data).read
+                    # app; preserve it so that it can be accessed again.
+                    #
+                    # `requests` (via urllib3) may read from the underlying
+                    # `HTTPResponse.fp`, so patch both `read` and `fp`.
+                    buffer = io.BytesIO(response_data)
+                    rv.read = buffer.read
+                    try:
+                        rv.fp = buffer
+                    except Exception:
+                        # Not all response objects expose `.fp`, but most do.
+                        pass
+
                     try:
                         # py3.6+ json.loads() can deal with bytes out of the box, but
                         # for older version we have to explicitly decode first
