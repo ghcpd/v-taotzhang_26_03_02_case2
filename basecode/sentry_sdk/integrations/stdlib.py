@@ -184,8 +184,27 @@ def _install_httplib():
                 with capture_internal_exceptions():
                     response_data = rv.read()
                     # once we've read() the body it can't be read() again by the
-                    # app; save it so that it can be accessed again
-                    rv.read = io.BytesIO(response_data).read
+                    # app; restore it so the application can still access it.
+                    # The HTTPResponse object often sets `fp` to None when the
+                    # body is consumed, which makes `isclosed()` return True.
+                    # Resetting `fp` to a fresh BytesIO ensures subsequent reads
+                    # work and the object appears open.
+                    buf = io.BytesIO(response_data)
+                    try:
+                        rv.fp = buf
+                        # adjust length if available so read() respects bounds
+                        if hasattr(rv, "length"):
+                            rv.length = len(response_data)
+                        if hasattr(rv, "chunked"):
+                            rv.chunked = False
+                        if hasattr(rv, "will_close"):
+                            rv.will_close = False
+                        # also ensure read1 uses the same buffer if present
+                        if hasattr(rv, "read1"):
+                            rv.read1 = buf.read
+                    except Exception:
+                        # Fallback: monkey-patch read directly
+                        rv.read = buf.read
                     try:
                         # py3.6+ json.loads() can deal with bytes out of the box, but
                         # for older version we have to explicitly decode first
